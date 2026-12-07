@@ -1,0 +1,77 @@
+# 우편 신호 중계: 노션 「Claude 우편함」에 "Claude→ 제목" 페이지가 새로 생기면
+# mailbox-signal 브랜치의 ping.txt 순번을 올려 뮤즈 훅을 깨운다(claude.ai 일반 대화용).
+# 한 번 돌면 약 57분 동안 30초마다 확인하고, 매시 정각 뒤에 다시 시작한다. 앱(index.html)과 무관.
+name: mailbox-relay
+on:
+  schedule:
+    - cron: "3 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: mailbox-relay
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 62
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: mailbox-signal
+      - name: relay
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          MAILBOX_PAGE: 42fa0aa6-50af-817e-b8e6-fc92feedd518
+          RUN_SECONDS: "3420"
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python3 - <<'EOF'
+          import json, os, subprocess, time, urllib.request
+          from datetime import datetime, timedelta, timezone
+          KST = timezone(timedelta(hours=9))
+          tok, page = os.environ["NOTION_TOKEN"], os.environ["MAILBOX_PAGE"]
+          end = time.time() + int(os.environ["RUN_SECONDS"])
+
+          def sh(*a):
+              return subprocess.run(a, check=True, capture_output=True, text=True).stdout
+
+          def children():
+              out, cur = [], None
+              while True:
+                  url = f"https://api.notion.com/v1/blocks/{page}/children?page_size=100" + (f"&start_cursor={cur}" if cur else "")
+                  req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}", "Notion-Version": "2022-06-28"})
+                  d = json.load(urllib.request.urlopen(req, timeout=30))
+                  out += d["results"]
+                  if not d.get("has_more"):
+                      return out
+                  cur = d["next_cursor"]
+
+          def new_mail():
+              seen = set(open("seen.txt").read().split()) if os.path.exists("seen.txt") else set()
+              return [b["id"] for b in children() if b["type"] == "child_page"
+                      and b["child_page"]["title"].strip().startswith(("Claude→", "Claude->"))
+                      and b["id"] not in seen]
+
+          while time.time() < end:
+              try:
+                  sh("git", "pull", "-q", "--rebase", "origin", "mailbox-signal")
+                  ids = new_mail()
+                  if ids:
+                      try:
+                          n = int(open("ping.txt").read().split()[0])
+                      except Exception:
+                          n = 0
+                      with open("seen.txt", "a") as f:
+                          f.write("".join(i + "\n" for i in ids))
+                      with open("ping.txt", "w") as f:
+                          f.write(f"{n + 1} {datetime.now(KST):%Y-%m-%dT%H:%M:%S%z}\n")
+                      sh("git", "add", "seen.txt", "ping.txt")
+                      sh("git", "commit", "-qm", f"[worklog-bot] signal {n + 1} (노션 {len(ids)}건)")
+                      sh("git", "push", "-q", "origin", "HEAD:mailbox-signal")
+                      print(f"신호 {n + 1}: {ids}", flush=True)
+              except Exception as e:
+                  print(f"오류: {e}", flush=True)
+              time.sleep(30)
+          EOF
